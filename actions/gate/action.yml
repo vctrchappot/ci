@@ -1,12 +1,15 @@
 name: CI gate
-description: Fails when a suite failed or was cancelled (skipped on purpose is fine) and records which tree passed on a pull request.
+description: Fails when a suite job failed or was cancelled (skipped on purpose is fine) and records which tree passed on a pull request.
 
 inputs:
   results:
-    description: toJSON(needs) of the gate job.
-    required: true
+    description: toJSON(needs) when the suites ran as separate jobs. Not needed when they ran as earlier steps of this job.
+    default: "{}"
   tree:
     description: Tree reported by the scope action.
+    default: ""
+  full:
+    description: true when every suite ran on this tree (the full output of the scope action).
     default: ""
   token:
     description: Token with statuses:write.
@@ -28,7 +31,8 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         TREE: ${{ inputs.tree }}
+        FULL: ${{ inputs.full == 'true' && ' full' || '' }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
         gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
-          -f state=success -f context=ci/verified-tree -f description="tree:$TREE"
+          -f state=success -f context=ci/verified-tree -f description="tree:$TREE$FULL"

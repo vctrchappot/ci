@@ -9,10 +9,14 @@ This repository is public and holds no secrets, so private repositories of the s
 - **Scope:** `.github/ci.json` in the calling repo maps path groups to suites (`verify`, `ui`, `backend`). Critical paths
   (workflows, lockfiles, rules, auth) and files nobody classified run everything. Any error in the scope step runs everything.
 - **Every command is timed.** A suite's commands run one per line; the log marks each with its duration and the job summary lists them in a table, so you can see what a suite spends its minutes on. Commands that depend on each other (`export`, `cd`, loops, a line that continues on the next) run as one block as before, and then only the total is timed.
-- **One install per job, one build per run.** Suites replace many small jobs that each installed and built.
+- **One job per run.** Scope, one install, verify, ui and backend run one after the other in the job `check`. Actions bills
+  every job rounded up to a whole minute, so several small jobs cost more than one long one. A failing suite ends the run.
+  The price: a run takes as long as its suites together instead of as long as the slowest.
 - **Skip what already passed:** a pull request records the tree it tested (commit status `ci/verified-tree`). The push to the
-  default branch after the merge skips its suites only if that exact tree passed, the previous commit's gate was green and no
-  critical path changed. Off until the repository variable `CI_SKIP_VERIFIED=1`; before that it logs `WOULD SKIP` and runs everything.
+  default branch after the merge skips its suites when that exact tree passed **every** suite, whatever it changed. A tree that
+  passed only the suites its paths asked for is skipped when no critical path changed and the commit before it is good: its
+  gate is green, or it is still running and was itself verified on a pull request, back to a finished green gate.
+  Off until the repository variable `CI_SKIP_VERIFIED=1`; before that it logs `WOULD SKIP` and runs everything.
 - **Drafts cost nothing.** Marking a pull request ready runs the checks.
 - **Force everything:** label `ci:full` or repository variable `CI_FULL=1`.
 - **One result to require:** `ci / check` (required on a branch protection rule, which a private repository only gets with GitHub Pro).
@@ -38,10 +42,10 @@ To bring the note of an already connected repository up to date, add `--refresh`
 
 | Path | Purpose |
 | --- | --- |
-| `.github/workflows/node-app.yml` | the reusable workflow: scope, verify, ui, backend, check |
+| `.github/workflows/node-app.yml` | the reusable workflow: one `check` job that scopes, then runs verify, ui, backend |
 | `actions/scope` | decides the suites (`scope.mjs`, no dependencies) |
 | `actions/setup` | Node, package manager cache, locked install (pnpm, yarn or npm) |
-| `actions/gate` | fails on failed or cancelled suites, records the verified tree |
+| `actions/gate` | records the verified tree (and fails on failed or cancelled suite jobs, if given any) |
 | `actions/run` | runs a suite's commands one per line, times each, writes the job summary (`run.mjs`, no dependencies) |
 | `examples/randr.ci.json` | a real policy, also the fixture of the tests |
 | `scripts/onboard.sh` | connect a repository |

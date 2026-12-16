@@ -1,7 +1,8 @@
 name: Node app checks
 
-# Reusable workflow: scope -> verify / ui / backend -> check. A job runs only when the repository's .github/ci.json says
-# the change set needs it AND the caller gave it a command. The job named `check` is the one result to require.
+# Reusable workflow: one job named `check`, the result to require. It decides what the change needs, then runs verify,
+# ui and backend one after the other, each only when the repository's .github/ci.json asks for it AND the caller gave it
+# a command. One job on purpose: Actions bills every job rounded up to a whole minute, and each job installs again.
 #
 # Caller (scripts/onboard.sh writes it):
 #   jobs:
@@ -34,7 +35,7 @@ on:
         type: string
         default: master
       runner:
-        description: Runner label for every job. One switch if the jobs ever move to self-hosted runners.
+        description: Runner label of the job. One switch if it ever moves to a self-hosted runner.
         type: string
         default: ubuntu-24.04
       ui-cache-dir:
@@ -55,15 +56,10 @@ on:
         default: ""
 
 jobs:
-  scope:
+  check:
     if: github.event.pull_request.draft != true
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 5
-    outputs:
-      verify: ${{ steps.scope.outputs.verify }}
-      ui: ${{ steps.scope.outputs.ui }}
-      backend: ${{ steps.scope.outputs.backend }}
-      tree: ${{ steps.scope.outputs.tree }}
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -75,89 +71,76 @@ jobs:
           ci-full: ${{ vars.CI_FULL }}
           skip-verified: ${{ vars.CI_SKIP_VERIFIED }}
 
-  verify:
-    needs: scope
-    if: needs.scope.outputs.verify == 'true' && inputs.verify != ''
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: vctrchappot/ci/actions/setup@v1
-        with:
-          node-version: ${{ inputs.node-version }}
-      - uses: vctrchappot/ci/actions/run@v1
-        with:
-          suite: verify
-          commands: ${{ inputs.verify }}
+      # What this run has to do. A suite without a command is skipped.
+      - id: plan
+        env:
+          VERIFY: ${{ steps.scope.outputs.verify == 'true' && inputs.verify != '' }}
+          UI: ${{ steps.scope.outputs.ui == 'true' && inputs.ui != '' }}
+          BACKEND: ${{ steps.scope.outputs.backend == 'true' && inputs.backend != '' }}
+        run: |
+          any=false
+          if [ "$VERIFY" = true ] || [ "$UI" = true ] || [ "$BACKEND" = true ]; then any=true; fi
+          { echo "verify=$VERIFY"; echo "ui=$UI"; echo "backend=$BACKEND"; echo "any=$any"; } >> "$GITHUB_OUTPUT"
 
-  ui:
-    needs: scope
-    if: needs.scope.outputs.ui == 'true' && inputs.ui != ''
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7.0.1
+      - if: steps.plan.outputs.backend == 'true' && inputs.java != ''
+        uses: actions/setup-java@v6.1.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java }}
       # Keyed on the content of the source files, taken before the install so node_modules is not part of it.
       - id: key
-        if: inputs.ui-cache-dir != ''
+        if: steps.plan.outputs.ui == 'true' && inputs.ui-cache-dir != ''
         env:
           SOURCES: ${{ inputs.ui-cache-sources }}
         run: echo "hash=$(git ls-files -s -- $SOURCES | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
-      - if: inputs.ui-cache-dir != ''
+      - if: steps.plan.outputs.ui == 'true' && inputs.ui-cache-dir != ''
         uses: actions/cache@v6.1.0
         with:
           path: ${{ inputs.ui-cache-dir }}
           key: ui-${{ runner.os }}-${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock') }}-${{ steps.key.outputs.hash }}
           restore-keys: |
             ui-${{ runner.os }}-${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock') }}-
-      - uses: vctrchappot/ci/actions/setup@v1
-        with:
-          node-version: ${{ inputs.node-version }}
-      - uses: vctrchappot/ci/actions/run@v1
-        with:
-          suite: ui
-          commands: ${{ inputs.ui }}
-      - if: failure() && inputs.ui-artifact-path != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-failure-report
-          path: ${{ inputs.ui-artifact-path }}
-          retention-days: 7
-
-  backend:
-    needs: scope
-    if: needs.scope.outputs.backend == 'true' && inputs.backend != ''
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - if: inputs.java != ''
-        uses: actions/setup-java@v6.1.0
-        with:
-          distribution: temurin
-          java-version: ${{ inputs.java }}
-      - if: inputs.backend-cache-dir != ''
+      - if: steps.plan.outputs.backend == 'true' && inputs.backend-cache-dir != ''
         uses: actions/cache@v6.1.0
         with:
           path: ${{ inputs.backend-cache-dir }}
           key: backend-${{ runner.os }}-${{ hashFiles('**/pnpm-lock.yaml', '**/package-lock.json', '**/yarn.lock') }}
           restore-keys: |
             backend-${{ runner.os }}-
-      - uses: vctrchappot/ci/actions/setup@v1
+      - if: steps.plan.outputs.any == 'true'
+        uses: vctrchappot/ci/actions/setup@v1
         with:
           node-version: ${{ inputs.node-version }}
-      - uses: vctrchappot/ci/actions/run@v1
+
+      # A failing suite ends the job: the cheapest one runs first, and the later ones are not paid for.
+      - if: steps.plan.outputs.verify == 'true'
+        timeout-minutes: 20
+        uses: vctrchappot/ci/actions/run@v1
+        with:
+          suite: verify
+          commands: ${{ inputs.verify }}
+      - id: ui
+        if: steps.plan.outputs.ui == 'true'
+        timeout-minutes: 25
+        uses: vctrchappot/ci/actions/run@v1
+        with:
+          suite: ui
+          commands: ${{ inputs.ui }}
+      - if: failure() && steps.ui.conclusion == 'failure' && inputs.ui-artifact-path != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-failure-report
+          path: ${{ inputs.ui-artifact-path }}
+          retention-days: 7
+      - if: steps.plan.outputs.backend == 'true'
+        timeout-minutes: 20
+        uses: vctrchappot/ci/actions/run@v1
         with:
           suite: backend
           commands: ${{ inputs.backend }}
 
-  check:
-    needs: [scope, verify, ui, backend]
-    if: always() && github.event.pull_request.draft != true
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 2
-    steps:
+      # Only reached when every suite above passed.
       - uses: vctrchappot/ci/actions/gate@v1
         with:
-          results: ${{ toJSON(needs) }}
-          tree: ${{ needs.scope.outputs.tree }}
+          tree: ${{ steps.scope.outputs.tree }}
+          full: ${{ steps.scope.outputs.full }}

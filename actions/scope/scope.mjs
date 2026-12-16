@@ -76,37 +76,83 @@ const out = (command, args) => {
   return result.status === 0 ? result.stdout.trim() : null;
 };
 
-/** The tree-already-verified lookup for pushes to the default branch. Returns { skip, reason }. */
-export function verifiedTreeVerdict({ repo, sha, before, tree, criticalChanged }) {
-  if (criticalChanged) return { skip: false, reason: "critical path changed" };
-  if (!before || /^0+$/.test(before)) return { skip: false, reason: "no previous commit" };
-  const gate = out("gh", [
-    "api",
-    `repos/${repo}/commits/${before}/check-runs?per_page=100`,
-    "--jq",
-    // Called as a reusable workflow, the gate job is reported as "<caller job> / check".
-    '[.check_runs[] | select((.name=="check" or (.name|endswith(" / check"))) and .status=="completed")] | sort_by(.completed_at) | last | .conclusion',
-  ]);
-  if (gate !== "success") return { skip: false, reason: `previous commit's gate was ${gate || "unknown"}` };
-  const heads = out("gh", ["api", `repos/${repo}/commits/${sha}/pulls`, "--jq", ".[].head.sha"]);
-  if (!heads) return { skip: false, reason: "no pull request found for this commit" };
-  for (const head of heads.split("\n")) {
-    const found = out("gh", [
-      "api",
-      `repos/${repo}/commits/${head}/statuses?per_page=100`,
-      "--jq",
-      '.[] | select(.context=="ci/verified-tree" and .state=="success") | .description',
-    ]);
-    if (found?.split("\n").includes(`tree:${tree}`)) {
-      return { skip: true, reason: `tree ${tree.slice(0, 10)} passed on PR head ${head.slice(0, 10)}` };
-    }
-  }
-  return { skip: false, reason: "tree was not verified on a pull request" };
+/**
+ * What GitHub knows about earlier commits. Separate from the decision so it can be tested without GitHub.
+ * @returns {{
+ *   gate: (commit: string) => string,
+ *   proof: (commit: string, tree: string) => { head: string, full: boolean } | "no-pr" | null,
+ *   tree: (commit: string) => string | null,
+ *   parent: (commit: string) => string | null,
+ * }}
+ */
+export function githubLookups(repo) {
+  return {
+    // Called as a reusable workflow, the gate job is reported as "<caller job> / check". Empty while it still runs.
+    gate: (commit) =>
+      out("gh", [
+        "api",
+        `repos/${repo}/commits/${commit}/check-runs?per_page=100`,
+        "--jq",
+        '[.check_runs[] | select((.name=="check" or (.name|endswith(" / check"))) and .status=="completed")] | sort_by(.completed_at) | last | .conclusion // empty',
+      ]) ?? "",
+    proof: (commit, tree) => {
+      const heads = out("gh", ["api", `repos/${repo}/commits/${commit}/pulls`, "--jq", ".[].head.sha"]);
+      if (!heads) return "no-pr";
+      let found = null;
+      for (const head of heads.split("\n")) {
+        const marks = out("gh", [
+          "api",
+          `repos/${repo}/commits/${head}/statuses?per_page=100`,
+          "--jq",
+          '.[] | select(.context=="ci/verified-tree" and .state=="success") | .description',
+        ])?.split("\n");
+        if (marks?.includes(`tree:${tree} full`)) return { head, full: true };
+        if (marks?.includes(`tree:${tree}`)) found = { head, full: false };
+      }
+      return found;
+    },
+    tree: (commit) => out("git", ["rev-parse", `${commit}^{tree}`]),
+    parent: (commit) => out("git", ["rev-parse", "--verify", "--quiet", `${commit}^1`]),
+  };
 }
 
-/** The reason to log for the default-branch lookup: a critical or forced run names the file or the force, not just "critical path changed". */
+/**
+ * Is the commit before this push good? A finished gate answers it. While that run is still going (merges in quick
+ * succession), a commit whose tree passed on its pull request counts if the one before it does, back to a finished gate.
+ */
+export function baseState(commit, lookups, depth = 10) {
+  const gate = lookups.gate(commit);
+  if (gate === "success") return { green: true };
+  if (gate) return { green: false, reason: `previous commit's gate was ${gate}` };
+  const tree = lookups.tree(commit);
+  const proof = tree ? lookups.proof(commit, tree) : null;
+  const parent = lookups.parent(commit);
+  if (depth <= 0 || !parent || !proof || proof === "no-pr") return { green: false, reason: "previous commit's gate was unknown" };
+  return baseState(parent, lookups, depth - 1);
+}
+
+/**
+ * The tree-already-verified lookup for pushes to the default branch. Returns { skip, reason }.
+ * A tree that passed every suite on its pull request needs no second run, whatever it changed. A tree that passed only
+ * the suites its paths asked for also needs a green commit before it and no critical path.
+ */
+export function verifiedTreeVerdict({ sha, before, tree, criticalChanged, forced = false }, lookups) {
+  if (forced) return { skip: false, reason: "forced" };
+  if (!before || /^0+$/.test(before)) return { skip: false, reason: "no previous commit" };
+  const proof = lookups.proof(sha, tree);
+  if (proof === "no-pr") return { skip: false, reason: "no pull request found for this commit" };
+  if (!proof) return { skip: false, reason: "tree was not verified on a pull request" };
+  const passed = `tree ${tree.slice(0, 10)} passed on PR head ${proof.head.slice(0, 10)}`;
+  if (proof.full) return { skip: true, reason: `${passed} with every suite` };
+  if (criticalChanged) return { skip: false, reason: "critical path changed" };
+  const base = baseState(before, lookups);
+  if (!base.green) return { skip: false, reason: base.reason };
+  return { skip: true, reason: passed };
+}
+
+/** The reason to log for the default-branch lookup: a critical or forced run names the file or the force. */
 export function lookupReason(lookup, verdict) {
-  return lookup.reason === "critical path changed" ? verdict.reason : lookup.reason;
+  return lookup.reason === "critical path changed" || lookup.reason === "forced" ? verdict.reason : lookup.reason;
 }
 
 function main() {
@@ -118,7 +164,7 @@ function main() {
     if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);
   };
   const everything = (reason) => {
-    Object.assign(outputs, { verify: true, ui: true, backend: true, skip: false, tree: "", reason });
+    Object.assign(outputs, { verify: true, ui: true, backend: true, skip: false, tree: "", full: false, reason });
     write();
   };
   try {
@@ -135,16 +181,14 @@ function main() {
     if (!files) return everything("no usable base commit");
     const verdict = decide(files, policy, { force });
     const tree = out("git", ["rev-parse", "HEAD^{tree}"]) ?? "";
-    Object.assign(outputs, verdict.suites, { skip: false, tree, reason: verdict.reason });
+    const full = Object.values(verdict.suites).every(Boolean);
+    Object.assign(outputs, verdict.suites, { skip: false, tree, full, reason: verdict.reason });
     if (onDefaultBranch) {
       // Pushes to the default branch used to run everything again. They may skip only if this exact tree passed on a PR.
-      const lookup = verifiedTreeVerdict({
-        repo: env.GITHUB_REPOSITORY,
-        sha: env.GITHUB_SHA,
-        before: base,
-        tree,
-        criticalChanged: verdict.critical || force,
-      });
+      const lookup = verifiedTreeVerdict(
+        { sha: env.GITHUB_SHA, before: base, tree, criticalChanged: verdict.critical, forced: force },
+        githubLookups(env.GITHUB_REPOSITORY),
+      );
       const enforce = env.CI_SKIP_VERIFIED === "1";
       console.log(
         `verified-tree: ${lookup.skip ? "WOULD SKIP" : "run"} (${lookupReason(lookup, verdict)}) ${enforce ? "[enforced]" : "[shadow: running everything anyway]"}`,

@@ -31,6 +31,9 @@ outputs:
   tree:
     description: Git tree of the tested commit, recorded by the gate.
     value: ${{ steps.scope.outputs.tree }}
+  full:
+    description: true when every suite was selected; the gate records it next to the tree.
+    value: ${{ steps.scope.outputs.full }}
   reason:
     description: Why these suites were chosen.
     value: ${{ steps.scope.outputs.reason }}
