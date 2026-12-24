@@ -35,7 +35,7 @@ on:
         type: string
         default: master
       runner:
-        description: Runner label of the job. One switch if it ever moves to a self-hosted runner.
+        description: Runner label of the job, or a JSON array of labels for a self-hosted runner.
         type: string
         default: ubuntu-24.04
       ui-cache-dir:
@@ -58,7 +58,7 @@ on:
 jobs:
   check:
     if: github.event.pull_request.draft != true
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7.0.1
